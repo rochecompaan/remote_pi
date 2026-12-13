@@ -46,6 +46,7 @@ class WsTransport implements PeerTransport, IControlLink {
     required String relayUrl,
     required String peerPubkey, // base64 standard or url — destination peer
     required SimpleKeyPair ed25519Key, // this device's Ed25519 long-term key
+    Duration connectTimeout = const Duration(seconds: 10),
   }) async {
     // Plan-18 follow-up — set a WS-level pingInterval (RFC 6455
     // control frames). This keeps the TCP connection alive through
@@ -59,6 +60,7 @@ class WsTransport implements PeerTransport, IControlLink {
     final WebSocketChannel ws = IOWebSocketChannel.connect(
       Uri.parse(toWsRelayUrl(relayUrl)),
       pingInterval: const Duration(seconds: 20),
+      connectTimeout: connectTimeout,
     );
     final transport = WsTransport._(ws);
 
@@ -146,6 +148,11 @@ class WsTransport implements PeerTransport, IControlLink {
     );
 
     try {
+      // Await the underlying TCP/TLS/WS handshake so DNS/connect errors
+      // propagate cleanly instead of becoming unhandled Future errors on
+      // `ws.ready`.
+      await ws.ready;
+
       // 1. Hello (standard base64 — matches relay registry format).
       // Plan 17: app is a client (no cwd) and always announces itself
       // on the canonical 'main' room. Pi-side hellos include their own

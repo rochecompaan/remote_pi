@@ -111,10 +111,12 @@ class HomeList extends HomeState {
             _peerLabel(a).toLowerCase().compareTo(_peerLabel(b).toLowerCase()),
       );
     final out = <HomeItem>[];
+    final seenKeys = <String>{};
     for (final p in sortedPeers) {
       final key = normalizeEpk != null
           ? normalizeEpk(p.remoteEpk)
           : p.remoteEpk;
+      if (!seenKeys.add(key)) continue;
       final rooms = roomsByPeer[key];
       if (rooms == null || rooms.isEmpty) continue;
       final sortedRooms = [...rooms]

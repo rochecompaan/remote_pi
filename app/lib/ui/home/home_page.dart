@@ -220,7 +220,7 @@ class HomePage extends StatelessWidget {
       statusLabel = 'Offline';
       statusColor = colors.warning;
     }
-    return Row(
+    final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Container(
@@ -255,8 +255,20 @@ class HomePage extends StatelessWidget {
             fontSize: 13,
           ),
         ),
+        if (!connected && !awaitingPairing) ...[
+          const SizedBox(width: 6),
+          Icon(LucideIcons.refreshCw, size: 12, color: statusColor),
+        ],
       ],
     );
+    if (!connected && !awaitingPairing) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: vm.reconnectNow,
+        child: row,
+      );
+    }
+    return row;
   }
 
   // ---------------------------------------------------------------------------
@@ -320,6 +332,31 @@ class HomePage extends StatelessWidget {
     return SliverMainAxisGroup(
       slivers: [
         tabs,
+        if (state.filter == HomeFilter.offline && counts.offline > 0)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: () => vm.clearOfflineRooms(),
+                  icon: Icon(
+                    LucideIcons.trash2,
+                    size: 14,
+                    color: context.colors.muted,
+                  ),
+                  label: Text(
+                    'Clear offline (${counts.offline})',
+                    style: TextStyle(
+                      fontFamily: kMonoFamily,
+                      fontSize: 12,
+                      color: context.colors.muted,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
           sliver: SliverList(

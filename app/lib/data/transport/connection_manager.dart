@@ -128,6 +128,7 @@ class ConnectionManager extends Service {
 
   Timer? _retryTimer;
   Timer? _pingTimer;
+  Timer? _resumeProbeTimer;
   // Plan-18 follow-up — watchdog timer that periodically checks for
   // "stuck offline" state (active peer set but status not online and
   // no retry / connect in flight). When detected, forces a fresh
@@ -144,6 +145,7 @@ class ConnectionManager extends Service {
   // Tracks the last-running connect token so the watchdog can tell
   // whether a connect is in flight (without poking at the live token).
   bool _connectInFlight = false;
+  bool _isBackgrounded = false;
 
   // Debounce timers — relay's control-frame firehose (peer_online +
   // presence + rooms snapshots, often dozens per second when multiple
@@ -156,14 +158,17 @@ class ConnectionManager extends Service {
   Timer? _presenceEmitTimer;
   Timer? _roomsEmitTimer;
   final Duration _emitDebounce;
+  final Duration _resumeProbeTimeout;
 
   ConnectionManager({
     required ConnectionFactory factory,
     required PairingStorage storage,
     Duration emitDebounce = const Duration(milliseconds: 50),
+    Duration resumeProbeTimeout = const Duration(milliseconds: 2500),
   }) : _factory = factory,
        _storage = storage,
-       _emitDebounce = emitDebounce {
+       _emitDebounce = emitDebounce,
+       _resumeProbeTimeout = resumeProbeTimeout {
     _startWatchdog();
   }
 
@@ -173,6 +178,7 @@ class ConnectionManager extends Service {
   void _startWatchdog() {
     _watchdogTimer?.cancel();
     _watchdogTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (_isBackgrounded) return;
       final peer = _activePeer;
       if (peer == null) return;
       if (_status is StatusOnline) return;
@@ -182,6 +188,67 @@ class ConnectionManager extends Service {
       // attempt is in flight. Kick the retry chain.
       _scheduleRetry(peer);
     });
+  }
+
+  /// Called when the app moves to the background (paused/hidden). Stops
+  /// burning retry backoff attempts against OS-blocked background sockets.
+  void onAppPaused() {
+    _isBackgrounded = true;
+    _cancelRetry();
+    _cancelResumeProbe();
+  }
+
+  /// Called when the app returns to the foreground (resumed). Resets retry
+  /// backoff and immediately reconnects if offline/retrying, or probes an
+  /// apparently-online socket so a half-open TCP connection killed by the OS
+  /// in the background recovers within [_resumeProbeTimeout] instead of
+  /// waiting 20s for RFC 6455 ping timeout.
+  void onAppResumed() {
+    _isBackgrounded = false;
+    _retryAttempt = 0;
+    final peer = _activePeer;
+    if (peer == null) return;
+    if (_status is StatusOnline) {
+      final onlineChannel = (_status as StatusOnline).channel;
+      _cancelResumeProbe();
+      _replaySubscriptions();
+      _resumeProbeTimer = Timer(_resumeProbeTimeout, () {
+        _resumeProbeTimer = null;
+        if (_status is! StatusOnline) return;
+        if (!identical((_status as StatusOnline).channel, onlineChannel)) {
+          return;
+        }
+        // No relay control frame or server message arrived in response to
+        // our resume probe — treat the socket as half-open and reconnect now.
+        // ignore: unawaited_futures
+        onlineChannel.close().catchError((Object _, StackTrace _) {});
+        _connect(peer);
+      });
+      return;
+    }
+    if (!_connectInFlight) {
+      _cancelRetry();
+      // ignore: unawaited_futures
+      _connect(peer);
+    }
+  }
+
+  /// Manual / immediate reconnect trigger: cancels backoff, resets attempts,
+  /// and opens a fresh connection for the active peer right away.
+  void reconnectNow() {
+    _isBackgrounded = false;
+    _retryAttempt = 0;
+    _cancelRetry();
+    _cancelResumeProbe();
+    final peer = _activePeer;
+    if (peer == null) return;
+    if (_status is StatusOnline) {
+      final old = (_status as StatusOnline).channel;
+      // ignore: unawaited_futures
+      old.close().catchError((Object _, StackTrace _) {});
+    }
+    // ignore: unawaited_futures
+    _connect(peer);
   }
 
   ConnectionStatus get status => _status;
@@ -434,6 +501,7 @@ class ConnectionManager extends Service {
   Future<void> _teardownActive({required bool emitNoPeer}) async {
     _cancelRetry();
     _cancelPing();
+    _cancelResumeProbe();
     _connectCancel?.cancel();
     _channelSub?.cancel();
     _channelSub = null;
@@ -455,6 +523,7 @@ class ConnectionManager extends Service {
   void dispose() {
     _cancelRetry();
     _cancelPing();
+    _cancelResumeProbe();
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
     _presenceEmitTimer?.cancel();
@@ -474,6 +543,7 @@ class ConnectionManager extends Service {
   Future<void> _connect(PeerRecord peer) async {
     _cancelRetry();
     _cancelPing();
+    _cancelResumeProbe();
     _connectCancel?.cancel();
     _channelSub?.cancel();
     _channelSub = null;
@@ -546,6 +616,12 @@ class ConnectionManager extends Service {
   }
 
   void _onControl(ControlInbound c) {
+    // Real inbound traffic from the relay proves the WS is alive: cancel any
+    // pending resume probe and reset retry backoff so future drops recover
+    // immediately even when no Pi room is actively chatting.
+    _cancelResumeProbe();
+    _retryAttempt = 0;
+
     // Relay-reported epks are base64 STANDARD (they came in from the
     // remote peer's `hello.pubkey`). Normalise once on insert so the map
     // is always keyed in the same canonical form regardless of what we
@@ -990,6 +1066,36 @@ class ConnectionManager extends Service {
     }
   }
 
+  /// Prune every cached room that is NOT currently live on the relay across
+  /// all paired peers. Returns the number of offline rooms removed.
+  Future<int> clearOfflineRooms() async {
+    var removed = 0;
+    final affectedKeys = <String>[];
+    for (final key in _roomsByPeer.keys.toList()) {
+      final list = _roomsByPeer[key];
+      if (list == null || list.isEmpty) continue;
+      final live = _liveRoomIds[key] ?? const <String>{};
+      final kept = list.where((r) => live.contains(r.roomId)).toList();
+      final delta = list.length - kept.length;
+      if (delta == 0) continue;
+      removed += delta;
+      affectedKeys.add(key);
+      if (kept.isEmpty) {
+        _roomsByPeer.remove(key);
+      } else {
+        _roomsByPeer[key] = kept;
+      }
+    }
+    if (removed == 0) return 0;
+    for (final key in affectedKeys) {
+      await _persistRoomsForPeer(key);
+    }
+    if (!_roomsController.isClosed) {
+      _roomsController.add(_roomsSnapshot());
+    }
+    return removed;
+  }
+
   /// Plan 17 fix — legacy migration hook for peers paired before
   /// `PeerRecord.roomId` existed. When the relay tells us about rooms
   /// for the active peer, and that peer has no persisted roomId yet,
@@ -1044,6 +1150,7 @@ class ConnectionManager extends Service {
       (msg) {
         // Real inbound — the Pi is alive and reachable. Safe to reset
         // both the ping miss counter and the retry backoff.
+        _cancelResumeProbe();
         final wasMissed = _missedPings;
         if (wasMissed > 0) {}
         if (_retryAttempt != 0) {}
@@ -1075,6 +1182,12 @@ class ConnectionManager extends Service {
     // Cancel any previous timer before scheduling — prevents the
     // "two timers firing back-to-back" footgun.
     _retryTimer?.cancel();
+    if (_isBackgrounded) {
+      // Do not burn retry attempts while Android Doze blocks network access;
+      // onAppResumed() will immediately reconnect with backoff reset to 0.
+      _retryTimer = null;
+      return;
+    }
     _retryTimer = Timer(delay, () {
       _retryTimer = null;
       _retryAttempt++;
@@ -1148,6 +1261,11 @@ class ConnectionManager extends Service {
     _pingTimer?.cancel();
     _pingTimer = null;
     _missedPings = 0;
+  }
+
+  void _cancelResumeProbe() {
+    _resumeProbeTimer?.cancel();
+    _resumeProbeTimer = null;
   }
 
   void _emit(ConnectionStatus s) {

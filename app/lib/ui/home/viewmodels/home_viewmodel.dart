@@ -216,6 +216,12 @@ class HomeViewModel extends ViewModel<HomeState> {
   Future<void> deleteRoom(String epk, String roomId) =>
       _conn.deleteCachedRoom(epk, roomId);
 
+  /// Prune all offline cached rooms across every paired peer in one tap.
+  Future<int> clearOfflineRooms() => _conn.clearOfflineRooms();
+
+  /// Trigger an immediate relay reconnect (cancels backoff).
+  void reconnectNow() => _conn.reconnectNow();
+
   @override
   void dispose() {
     _disposed = true;

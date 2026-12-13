@@ -94,3 +94,9 @@ graphify-out
 marketing/
 
 openspec
+
+# Local Android release signing secrets
+app/android/key.properties
+app/android/signing/
+*.jks
+*.keystore

@@ -84,13 +84,19 @@ class _BootState extends ChangeNotifier {
     installWatcherAfterBoot?.call();
 
     // Plan 24 — pull mesh_versions from the relay BEFORE listing peers
-    // so a reinstall on a new device materialises the same membership
-    // the user had on the old one. Failure (offline, relay down, 4xx)
-    // is logged inside the service and we fall back gracefully on the
-    // local cache.
-    await meshSync.pullOnDemand();
-
-    final peers = await storage.listPeers();
+    // when local storage has no peers yet (fresh install / reinstall), so
+    // restored membership materialises before routing decides onboarding vs
+    // home. When peers are already cached locally, don't block cold-start
+    // WebSocket boot behind an HTTP round-trip (up to 8s+8s timeout): fire
+    // mesh sync in the background and connect immediately.
+    var peers = await storage.listPeers();
+    if (peers.isEmpty) {
+      await meshSync.pullOnDemand();
+      peers = await storage.listPeers();
+    } else {
+      // ignore: unawaited_futures
+      meshSync.pullOnDemand().catchError((Object _, StackTrace _) => false);
+    }
     _hasPeer = peers.isNotEmpty;
     // Plan 14: a user who already has a peer is implicitly onboarded —
     // they paired in an earlier app version that predates the

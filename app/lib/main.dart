@@ -61,14 +61,18 @@ class _RemotePiAppState extends State<RemotePiApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final meshSync = injector.get<MeshSyncService>();
+    final conn = injector.get<ConnectionManager>();
     switch (state) {
       case AppLifecycleState.resumed:
+        conn.onAppResumed();
         meshSync.startPolling();
         // ignore: unawaited_futures
         meshSync.pullOnDemand();
-      case AppLifecycleState.inactive:
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
+        conn.onAppPaused();
+        meshSync.stopPolling();
+      case AppLifecycleState.inactive:
       case AppLifecycleState.detached:
         meshSync.stopPolling();
     }

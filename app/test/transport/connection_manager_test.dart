@@ -1495,6 +1495,127 @@ void _registerRoomsTests() {
         cm.dispose();
       },
     );
+
+    test(
+      'onAppResumed immediately reconnects from StatusRetrying and resets backoff',
+      () async {
+        var attempts = 0;
+        final ch = _ControllableChannel();
+        final cm = ConnectionManager(
+          factory: (_, _) async {
+            attempts++;
+            if (attempts == 1) throw Exception('doze dns failure');
+            return ch;
+          },
+          storage: _FakeStorage([_fakePeer()]),
+          emitDebounce: Duration.zero,
+        );
+        await cm.connectTo(_fakePeer());
+        expect(cm.status, isA<StatusRetrying>());
+
+        // App paused then resumed — should reconnect immediately without
+        // waiting for the 1s..30s retry timer.
+        cm.onAppPaused();
+        cm.onAppResumed();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(attempts, 2);
+        expect(cm.status, isA<StatusOnline>());
+
+        cm.dispose();
+      },
+    );
+
+    test(
+      'onAppResumed reconnects half-open online socket when probe times out',
+      () async {
+        var attempts = 0;
+        final ch1 = _ControllableChannel();
+        final ch2 = _ControllableChannel();
+        final cm = ConnectionManager(
+          factory: (_, _) async => ++attempts == 1 ? ch1 : ch2,
+          storage: _FakeStorage([_fakePeer()]),
+          emitDebounce: Duration.zero,
+          resumeProbeTimeout: const Duration(milliseconds: 40),
+        );
+        await cm.connectTo(_fakePeer());
+        expect(cm.status, isA<StatusOnline>());
+
+        cm.onAppPaused();
+        cm.onAppResumed();
+        // No control or server frame arrives on ch1 → treated as half-open.
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        expect(attempts, 2);
+        expect(cm.status, isA<StatusOnline>());
+        expect((cm.status as StatusOnline).channel, same(ch2));
+
+        cm.dispose();
+      },
+    );
+
+    test(
+      'onAppResumed keeps healthy online socket when control frame answers probe',
+      () async {
+        var attempts = 0;
+        final ch1 = _ControllableChannel();
+        final cm = ConnectionManager(
+          factory: (_, _) async {
+            attempts++;
+            return ch1;
+          },
+          storage: _FakeStorage([_fakePeer()]),
+          emitDebounce: Duration.zero,
+          resumeProbeTimeout: const Duration(milliseconds: 60),
+        );
+        await cm.connectTo(_fakePeer());
+
+        cm.onAppPaused();
+        cm.onAppResumed();
+        ch1.pushControl(const PeerOnline(peer: 'epk_test'));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+
+        expect(attempts, 1);
+        expect((cm.status as StatusOnline).channel, same(ch1));
+
+        cm.dispose();
+      },
+    );
+
+    test(
+      'clearOfflineRooms removes cached offline rooms and keeps live rooms',
+      () async {
+        final ch = _ControllableChannel();
+        final storage = _FakeStorage([_fakePeer()]);
+        final cm = ConnectionManager(
+          factory: (_, _) async => ch,
+          storage: storage,
+          emitDebounce: Duration.zero,
+        );
+        await cm.connectTo(_fakePeer());
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        ch.pushControl(const RoomsSnapshot(peer: 'epk_test', rooms: [
+          RoomInfo(roomId: 'live1', startedAt: 1),
+          RoomInfo(roomId: 'stale1', startedAt: 2),
+          RoomInfo(roomId: 'stale2', startedAt: 3),
+        ]));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // Relay now reports only live1; stale1 and stale2 stay cached offline.
+        ch.pushControl(const RoomsSnapshot(peer: 'epk_test', rooms: [
+          RoomInfo(roomId: 'live1', startedAt: 1),
+        ]));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(cm.roomsFor('epk_test').length, 3);
+
+        final removed = await cm.clearOfflineRooms();
+        expect(removed, 2);
+        expect(cm.roomsFor('epk_test').map((r) => r.roomId), ['live1']);
+
+        cm.dispose();
+      },
+    );
   });
 }
 
